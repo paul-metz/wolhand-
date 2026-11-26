@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Canvas, useFrame, useThree } from '@react-three/fiber'
 import * as THREE from 'three'
+import { SPRING, createSpring, disposeSpring, stepSpring, renderSpring, grabEnd, releaseEnd, setPinned, nodeOfEnd, distanceToSpring } from './spring.js'
+import { recognizeSpring } from './springSketch.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 
 /* ------------------------------------------------------------------ */
 /*  Réglages                                                           */
 /* ------------------------------------------------------------------ */
 const MP_HANDS_VERSION = '0.4.1675469240'
-const MP_CAMERA_VERSION = '0.3.1675466862'
 const VIDEO_W = 1280
 const VIDEO_H = 720
 const ASPECT = VIDEO_W / VIDEO_H
@@ -45,22 +46,54 @@ function loadGlobal(name, url) {
 
 const getHandsCtor = () =>
   loadGlobal('Hands', `https://cdn.jsdelivr.net/npm/@mediapipe/hands@${MP_HANDS_VERSION}/hands.js`)
-const getCameraCtor = () =>
-  loadGlobal('Camera', `https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@${MP_CAMERA_VERSION}/camera_utils.js`)
+// Message affiché selon la cause réelle de l'échec d'accès à la webcam
+function cameraErrorMessage(e) {
+  switch (e && e.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return "Accès à la caméra refusé : autorisez la caméra pour ce site (ou ouvrez l'application dans un navigateur), puis réessayez."
+    case 'NotFoundError':
+    case 'OverconstrainedError':
+      return 'Aucune caméra détectée.'
+    case 'NotReadableError':
+    case 'AbortError':
+      return 'La caméra est déjà utilisée par une autre application.'
+    case 'NotSupportedError':
+      return "Caméra inaccessible : la page doit être servie en HTTPS ou sur localhost."
+    default:
+      return 'Webcam indisponible : ' + ((e && e.message) || String(e))
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /*  Suivi des mains                                                    */
 /* ------------------------------------------------------------------ */
-function useHandTracking(videoRef, latestRef, setError) {
+// attempt : incrémenté par le bouton « Réessayer » pour relancer la demande d'accès
+function useHandTracking(videoRef, latestRef, setError, attempt) {
   useEffect(() => {
     let cancelled = false
     let hands = null
-    let camera = null
+    let stream = null
+    let raf = 0
+    setError(null)
 
     ;(async () => {
       try {
+        // 1. Webcam d'abord : un refus est détecté immédiatement, sans charger le modèle
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw Object.assign(new Error('navigator.mediaDevices indisponible'), { name: 'NotSupportedError' })
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: VIDEO_W }, height: { ideal: VIDEO_H }, facingMode: 'user' },
+          audio: false,
+        })
+        if (cancelled) return
+        const video = videoRef.current
+        video.srcObject = stream
+        await video.play()
+
+        // 2. Modèle MediaPipe Hands
         const HandsCtor = await getHandsCtor()
-        const CameraCtor = await getCameraCtor()
         if (cancelled) return
 
         hands = new HandsCtor({
@@ -81,26 +114,35 @@ function useHandTracking(videoRef, latestRef, setError) {
           }
         })
 
-        camera = new CameraCtor(videoRef.current, {
-          onFrame: async () => {
-            if (!cancelled && hands) await hands.send({ image: videoRef.current })
-          },
-          width: VIDEO_W,
-          height: VIDEO_H,
-        })
-        await camera.start()
+        // 3. Boucle d'analyse : une image à la fois, cadencée sur l'affichage
+        const tick = async () => {
+          if (cancelled) return
+          try {
+            if (video.readyState >= 2) await hands.send({ image: video })
+          } catch (e) {
+            console.error('Suivi des mains interrompu :', e)
+            if (!cancelled) setError('Suivi des mains interrompu : ' + (e.message || e))
+            return
+          }
+          if (!cancelled) raf = requestAnimationFrame(tick)
+        }
+        tick()
       } catch (e) {
-        console.error(e)
-        if (!cancelled) setError("Webcam indisponible : autorisez l'accès à la caméra.")
+        if (cancelled) return
+        if (e && e.name === 'NotAllowedError') console.warn('Accès caméra refusé par le navigateur :', e.message)
+        else console.error('Webcam indisponible :', e)
+        setError(cameraErrorMessage(e))
       }
     })()
 
     return () => {
       cancelled = true
-      try { camera && camera.stop() } catch (_) {}
+      cancelAnimationFrame(raf)
+      if (stream) stream.getTracks().forEach((tr) => tr.stop())
+      if (videoRef.current) videoRef.current.srcObject = null
       try { hands && hands.close() } catch (_) {}
     }
-  }, [videoRef, latestRef, setError])
+  }, [videoRef, latestRef, setError, attempt])
 }
 
 /* ------------------------------------------------------------------ */
@@ -366,7 +408,8 @@ const FOAM_X = {
   skinBeta: 3.2, // raideur exponentielle (loi de Hooke durcissante)
   skinS: 80, // force de rappel à la limite, × limite (unités monde)
   // 3. empilement
-  gravity: 7, // 0 = désactive la pesanteur (et donc l'empilement)
+  floorMargin: 0.9, // le sol est relevé de cette marge : les objets posés restent bien visibles
+  gravity: 9.81, // 0 = désactive la pesanteur (et donc l'empilement)
   friction: 0.6, // coefficient de frottement de contact (roulement / glissement)
   sagMax: 0.2, // affaissement maximal (fraction de hauteur)
   sagGain: 0.9, // affaissement par unité de poids supporté
@@ -448,7 +491,7 @@ function foamSettle(blobs, dt, hx, hy) {
   }
   for (const b of blobs) {
     if (b.dying || b.holders.length || !b.rendered) continue
-    const fl = -hy + silRadius(b, 0, -1)
+    const fl = -hy + FOAM_X.floorMargin + silRadius(b, 0, -1)
     const ce = hy - silRadius(b, 0, 1)
     const wr = hx - silRadius(b, 1, 0)
     const wl = -hx + silRadius(b, -1, 0)
@@ -766,6 +809,7 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
     nextHand: 1,
     respawn: 0,
     cursors: [],
+    springs: [], // ressorts élastiques (module spring.js)
   })
 
   // pont vers l'interface HTML (menu contextuel) : sélection, couleur, suppression
@@ -795,6 +839,94 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
           if (d < 1.0 && d < bestD) { bestD = d; best = b }
         }
         return best ? { id: best.id, hex: '#' + best.colorTarget.getHexString(), type: best.type } : null
+      },
+      // ressorts (module spring.js)
+      pickSpring(px, py) {
+        if (!W.vw) return null
+        const x = (px / window.innerWidth - 0.5) * W.vw
+        const y = (0.5 - py / window.innerHeight) * W.vh
+        let best = null
+        let bd = 0.45
+        for (const sp of W.springs) { const d = distanceToSpring(sp, x, y); if (d < bd) { bd = d; best = sp } }
+        return best && { id: best.id, k: best.k, c: best.c, pinA: best.pin[0], pinB: best.pin[1] }
+      },
+      // dessin à main levée : un zigzag / des spires deviennent un ressort (extrémité A fixe, B libre)
+      addSpringFromStroke(pts) {
+        const r = recognizeSpring(pts)
+        if (!r || !W.vw) return false
+        const toW = (p) => ({ x: (p.x / window.innerWidth - 0.5) * W.vw, y: (0.5 - p.y / window.innerHeight) * W.vh })
+        const a = toW(r.a), b = toW(r.b)
+        if (W.springs.length >= 4) { const old = W.springs.shift(); old.held.forEach((h) => { if (h) h.spring = null }); disposeSpring(old, root.current) }
+        const k = W.vw / window.innerWidth // unités monde par pixel
+        W.springs.push(createSpring(a.x, a.y, root.current, W.vw / 2, { x2: b.x, y2: b.y, coils: r.coils, radius: r.amp * k * 0.9 }))
+        return true
+      },
+      // souris : le bouton gauche saisit une extrémité de ressort et la suit exactement (comme une main qui pince)
+      mouseGrab(px, py) {
+        if (!W.vw) return false
+        const x = (px / window.innerWidth - 0.5) * W.vw
+        const y = (0.5 - py / window.innerHeight) * W.vh
+        let best = null
+        let bd = SPRING.grabRadius + 0.1
+        for (const sp of W.springs) {
+          for (const end of [0, 1]) {
+            if (sp.held[end]) continue
+            const n = nodeOfEnd(sp, end)
+            const d = Math.hypot(x - sp.x[n], y - sp.y[n])
+            if (d < bd) { bd = d; best = { sp, end } }
+          }
+        }
+        if (!best) return false
+        const m = { pt: new THREE.Vector2(x, y), prev: new THREE.Vector2(x, y), vel: new THREE.Vector2(), spring: best }
+        grabEnd(best.sp, best.end, m)
+        W.mouse = m
+        return true
+      },
+      mouseMove(px, py) {
+        if (!W.mouse || !W.vw) return
+        W.mouse.pt.set((px / window.innerWidth - 0.5) * W.vw, (0.5 - py / window.innerHeight) * W.vh)
+      },
+      mouseRelease() {
+        const m = W.mouse
+        if (!m) return
+        if (m.spring) { releaseEnd(m.spring.sp, m.spring.end, m); m.spring = null }
+        W.mouse = null
+      },
+      mouseHover(px, py) { // surligne l'extrémité survolée ; renvoie true si on peut la saisir
+        if (!W.vw) return false
+        const x = (px / window.innerWidth - 0.5) * W.vw
+        const y = (0.5 - py / window.innerHeight) * W.vh
+        let over = false
+        for (const sp of W.springs) {
+          for (const end of [0, 1]) {
+            const n = nodeOfEnd(sp, end)
+            const h = !sp.held[end] && Math.hypot(x - sp.x[n], y - sp.y[n]) < SPRING.grabRadius + 0.1
+            sp.hover[end] = h
+            over = over || h
+          }
+        }
+        return over
+      },
+      addSpring(px, py) {
+        if (!W.vw || W.springs.length >= 4) return
+        const x = (px / window.innerWidth - 0.5) * W.vw
+        const y = (0.5 - py / window.innerHeight) * W.vh
+        W.springs.push(createSpring(x, y, root.current, W.vw / 2))
+      },
+      setSpring(id, patch) {
+        const sp = W.springs.find((x) => x.id === id)
+        if (!sp) return
+        if (patch.k !== undefined) sp.k = patch.k
+        if (patch.c !== undefined) sp.c = patch.c
+        if (patch.pinA !== undefined) setPinned(sp, 0, patch.pinA)
+        if (patch.pinB !== undefined) setPinned(sp, 1, patch.pinB)
+      },
+      removeSpring(id) {
+        const sp = W.springs.find((x) => x.id === id)
+        if (!sp) return
+        sp.held.forEach((h) => { if (h) h.spring = null })
+        disposeSpring(sp, root.current)
+        W.springs = W.springs.filter((x) => x !== sp)
       },
       setColor(id, hex) {
         const b = W.blobs.find((x) => x.id === id)
@@ -863,7 +995,31 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
       W.blobs = W.blobs.filter((x) => x !== blob)
     }
 
+    // ressorts : saisie d'une extrémité (suit exactement la main) et relâchement (l'énergie stockée est restituée)
+    const grabSpringEnd = (hand) => {
+      let best = null
+      let bd = SPRING.grabRadius
+      for (const sp of W.springs) {
+        for (const end of [0, 1]) {
+          if (sp.held[end]) continue
+          const n = nodeOfEnd(sp, end)
+          const d = Math.hypot(hand.pt.x - sp.x[n], hand.pt.y - sp.y[n])
+          if (d < bd) { bd = d; best = { sp, end } }
+        }
+      }
+      if (!best) return false
+      grabEnd(best.sp, best.end, hand)
+      hand.spring = best
+      return true
+    }
+    const releaseSpring = (hand) => {
+      if (!hand.spring) return
+      releaseEnd(hand.spring.sp, hand.spring.end, hand)
+      hand.spring = null
+    }
+
     const release = (hand) => {
+      releaseSpring(hand)
       const blob = hand.blob
       if (!blob) return
       const i = blob.holders.indexOf(hand)
@@ -984,7 +1140,7 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
     /* ---------- saisie / relâchement ---------- */
     for (const hand of W.hands.values()) {
       if (hand.pinch) {
-        if (!hand.blob) {
+        if (!hand.blob && !hand.spring && !grabSpringEnd(hand)) {
           let best = null
           let bestSd = Infinity
           for (const b of W.blobs) {
@@ -1001,10 +1157,19 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
           }
           if (best) (best.holders.length === 0 ? grabFirst : grabSecond)(best, hand)
         }
-      } else if (hand.blob) {
+      } else if (hand.blob || hand.spring) {
         release(hand)
       }
     }
+
+    /* ---------- ressorts : physique masses-ressorts ---------- */
+    const mouse = W.mouse
+    if (mouse && mouse.spring) { // vitesse de la souris (Δp/Δt) : l'extrémité est lancée au relâchement
+      const v = mouse.pt.clone().sub(mouse.prev).divideScalar(Math.max(dt, 1 / 120)).clampLength(0, 25)
+      mouse.vel.lerp(v, 0.5)
+      mouse.prev.copy(mouse.pt)
+    }
+    for (const sp of W.springs) stepSpring(sp, dt, { hx, hy, g: FOAM_X.gravity, floorY: -hy + FOAM_X.floorMargin })
 
     /* ---------- physique de chaque boule (mêmes lois pour toutes) ---------- */
     const toTear = []
@@ -1130,7 +1295,7 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
         const wxR = hx - sR(1, 0)
         const wxL = -hx + sR(-1, 0)
         const wyT = hy - sR(0, 1)
-        const wyB = -hy + sR(0, -1)
+        const wyB = -hy + FOAM_X.floorMargin + sR(0, -1)
         if (blob.c.x > wxR) { blob.c.x = wxR; blob.vel.x *= -0.5 }
         if (blob.c.x < wxL) { blob.c.x = wxL; blob.vel.x *= -0.5 }
         if (blob.c.y > wyT) { blob.c.y = wyT; blob.vel.y *= -0.5 }
@@ -1308,6 +1473,7 @@ function Scene({ latestRef, overlayRef, bridgeRef }) {
 
     /* ---------- rendu ---------- */
     for (const blob of W.blobs) renderBlob(blob, t, dt)
+    for (const sp of W.springs) renderSpring(sp)
 
     const hs = [...W.hands.values()]
     W.cursors.forEach((c, i) => {
@@ -1414,6 +1580,7 @@ function ColorPicker({ hex, onChange }) {
   )
 }
 
+const BG_COLOR = '#cfe0a8' // vert tilleul, fixe (indépendant de la gravité)
 const MENU_CSS = `
 .wl-menu{position:fixed;z-index:50;width:232px;box-sizing:border-box;padding:8px;border-radius:16px;
   background:rgba(255,255,255,0.75);-webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4);
@@ -1433,6 +1600,28 @@ const MENU_CSS = `
 .wl-shape svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round}
 .wl-shape:hover{background:rgba(0,0,0,0.045);color:#1d1d1f}
 .wl-shape.sel{background:rgba(0,0,0,0.07);color:#1d1d1f}
+.wl-grav{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;padding:9px 10px;border:0;border-radius:10px;background:transparent;
+  font:inherit;color:#1d1d1f;cursor:pointer;transition:background .15s}
+.wl-grav:hover{background:rgba(0,0,0,0.045)}
+.wl-grav small{display:block;margin-top:3px;font-size:11px;color:#86868b}
+.wl-grav-l{text-align:left}
+.wl-switch{position:relative;flex:none;width:34px;height:20px;border-radius:10px;background:rgba(0,0,0,0.18);transition:background .25s}
+.wl-switch::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,0.25);transition:transform .25s cubic-bezier(0.16,1,0.3,1)}
+.wl-switch.on{background:#34c759}
+.wl-switch.on::after{transform:translateX(14px)}
+.wl-fab{position:fixed;right:22px;bottom:26px;z-index:40;width:16px;height:16px;padding:0;border-radius:50%;border:0;background:#4c8a3f;cursor:pointer;
+  box-shadow:0 0 0 0 rgba(76,138,63,0.0);transition:transform .2s cubic-bezier(0.16,1,0.3,1),box-shadow .2s,background .2s}
+.wl-fab::before{content:'';position:absolute;inset:-12px;border-radius:50%} /* zone de clic plus large que le point */
+.wl-fab:hover{transform:scale(1.35);background:#3c7a31;box-shadow:0 0 0 6px rgba(76,138,63,0.18)}
+.wl-fab:active{transform:scale(1.1)}
+.wl-add{display:flex;align-items:center;gap:8px;width:100%;padding:9px 10px;border:0;border-radius:10px;background:transparent;font:inherit;color:#1d1d1f;cursor:pointer;transition:background .15s}
+.wl-add:hover{background:rgba(0,0,0,0.045)}
+.wl-add svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.wl-rng{padding:6px 10px 8px}
+.wl-rng-h{display:flex;justify-content:space-between;color:#6b6b72;font-size:12px;margin-bottom:6px}
+.wl-rng-h b{font-weight:600;color:#1d1d1f;font-variant-numeric:tabular-nums}
+.wl-rng input{width:100%;margin:0;-webkit-appearance:none;appearance:none;height:4px;border-radius:2px;background:rgba(0,0,0,0.12);outline:none}
+.wl-rng input::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#fff;border:1px solid rgba(0,0,0,0.18);box-shadow:0 1px 4px rgba(0,0,0,0.22);cursor:pointer}
 .wl-sep{height:1px;margin:6px 4px;background:rgba(0,0,0,0.07)}
 .wl-label{padding:6px 10px 8px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:rgba(0,0,0,0.42)}
 .wl-sw{display:flex;gap:9px;padding:0 10px 10px;flex-wrap:wrap}
@@ -1458,6 +1647,80 @@ const SHAPE_OPTIONS = [
   { type: 'pyramid', label: 'Pyramide', icon: <svg viewBox="0 0 24 24"><path d="M12 4l8 14-8 2-8-2z" /><path d="M12 4v16M4 18l8-3 8 3" opacity=".55" /></svg> },
   { type: 'cylinder', label: 'Cylindre', icon: <svg viewBox="0 0 24 24"><ellipse cx="12" cy="6.5" rx="6.5" ry="2.6" /><path d="M5.5 6.5v11c0 1.4 2.9 2.6 6.5 2.6s6.5-1.2 6.5-2.6v-11" /></svg> },
 ]
+
+// menu du fond (clic droit sur l'espace vide) : bascule de la gravité
+function BackgroundMenu({ menu, closing, gravity, onToggle, onAddSpring }) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setOpen(true))
+    return () => cancelAnimationFrame(id)
+  }, [])
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - 232 - 8))
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - 130))
+  return (
+    <div
+      className={'wl-menu' + (open && !closing ? ' open' : '')}
+      style={{ left, top, pointerEvents: closing ? 'none' : 'auto' }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <button className="wl-grav" onClick={onToggle} role="switch" aria-checked={gravity}>
+        <span className="wl-grav-l">
+          Gravité
+          <small>{gravity ? 'g = 9,81 m/s²' : 'Zéro-G · apesanteur'}</small>
+        </span>
+        <span className={'wl-switch' + (gravity ? ' on' : '')} />
+      </button>
+      <div className="wl-sep" />
+      <button className="wl-add" onClick={onAddSpring}>
+        <svg viewBox="0 0 24 24"><path d="M3 12h3l1.5-5 3 10 3-10 3 10 1.5-5h3" /></svg>
+        Ajouter un ressort
+      </button>
+    </div>
+  )
+}
+
+// menu d'un ressort (clic droit dessus) : raideur k, amortissement c, extrémités fixes ou libres
+function SpringMenu({ menu, closing, onSet, onDelete }) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setOpen(true))
+    return () => cancelAnimationFrame(id)
+  }, [])
+  const left = Math.max(8, Math.min(menu.x, window.innerWidth - 232 - 8))
+  const top = Math.max(8, Math.min(menu.y, window.innerHeight - 300))
+  return (
+    <div
+      className={'wl-menu' + (open && !closing ? ' open' : '')}
+      style={{ left, top, pointerEvents: closing ? 'none' : 'auto' }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      <div className="wl-rng">
+        <div className="wl-rng-h"><span>Raideur k</span><b>{menu.k.toFixed(0)}</b></div>
+        <input type="range" min="5" max="200" step="1" value={menu.k} onChange={(e) => onSet({ k: +e.target.value })} />
+      </div>
+      <div className="wl-rng">
+        <div className="wl-rng-h"><span>Amortissement c</span><b>{menu.c.toFixed(2)}</b></div>
+        <input type="range" min="0" max="6" step="0.05" value={menu.c} onChange={(e) => onSet({ c: +e.target.value })} />
+      </div>
+      <div className="wl-sep" />
+      <button className="wl-grav" onClick={() => onSet({ pinA: !menu.pinA })} role="switch" aria-checked={menu.pinA}>
+        <span className="wl-grav-l">Extrémité A fixe</span>
+        <span className={'wl-switch' + (menu.pinA ? ' on' : '')} />
+      </button>
+      <button className="wl-grav" onClick={() => onSet({ pinB: !menu.pinB })} role="switch" aria-checked={menu.pinB}>
+        <span className="wl-grav-l">Extrémité B fixe</span>
+        <span className={'wl-switch' + (menu.pinB ? ' on' : '')} />
+      </button>
+      <div className="wl-sep" />
+      <button className="wl-del" onClick={onDelete}>
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12M9 7V4h6v3" /></svg>
+        Supprimer le ressort
+      </button>
+    </div>
+  )
+}
 
 function ContextMenu({ menu, closing, onColor, onDelete, onShape }) {
   const [open, setOpen] = useState(false)
@@ -1522,14 +1785,18 @@ export default function App() {
   const [phase, setPhase] = useState('splash') // splash -> fading -> main
   const [menu, setMenu] = useState(null) // {x, y, id, hex}
   const [closing, setClosing] = useState(false)
+  const [gravity, setGravity] = useState(true) // pesanteur active (g = 9,81) ou apesanteur (0)
   const closeTimer = useRef(null)
+  const sketchRef = useRef(null)
+  const [hint, setHint] = useState(true)
 
   // La webcam démarre dès le lancement (demande d'autorisation pendant le logo)
-  useHandTracking(videoRef, latestRef, setError)
+  const [camAttempt, setCamAttempt] = useState(0)
+  useHandTracking(videoRef, latestRef, setError, camAttempt)
 
   useEffect(() => {
     const t1 = setTimeout(() => setPhase('fading'), 2000) // logo affiché 2 s exactement
-    const t2 = setTimeout(() => setPhase('main'), 2500) // fondu de 0,5 s
+    const t2 = setTimeout(() => setPhase('main'), 4500) // fondu de 0,5 s
     return () => { clearTimeout(t1); clearTimeout(t2) }
   }, [])
 
@@ -1541,29 +1808,109 @@ export default function App() {
 
   // clic droit : menu sur une sphère ; clic ailleurs / Échap : fermeture douce
   useEffect(() => {
-    const onContext = (e) => {
+    const onContext = (e) => { // clic droit, Ctrl+clic ou DOUBLE-CLIC : ouvre le menu de l'élément visé (boule, ressort ou fond)
       e.preventDefault()
       if (phase !== 'main') return
-      const hit = bridgeRef.current && bridgeRef.current.pick(e.clientX, e.clientY)
-      if (hit) {
-        clearTimeout(closeTimer.current)
-        setClosing(false)
+      if (e.target.closest && e.target.closest('.wl-menu')) return
+      const sp = bridgeRef.current && bridgeRef.current.pickSpring(e.clientX, e.clientY)
+      const hit = !sp && bridgeRef.current && bridgeRef.current.pick(e.clientX, e.clientY)
+      clearTimeout(closeTimer.current)
+      setClosing(false)
+      if (sp) {
+        setMenu({ x: e.clientX, y: e.clientY, spring: true, ...sp, key: performance.now() })
+      } else if (hit) {
         setMenu({ x: e.clientX, y: e.clientY, id: hit.id, hex: hit.hex, type: hit.type, key: performance.now() })
-      } else if (menu) {
-        closeMenu()
+      } else {
+        setMenu({ x: e.clientX, y: e.clientY, bg: true, key: performance.now() }) // fond vide
       }
     }
-    const onDown = (e) => { if (menu && e.button !== 2) closeMenu() }
+    const onDown = (e) => { if (menu && e.button !== 2 && !e.ctrlKey) closeMenu() } // Ctrl+clic (Mac) = clic droit
     const onKey = (e) => { if (e.key === 'Escape' && menu) closeMenu() }
     window.addEventListener('contextmenu', onContext)
+    window.addEventListener('dblclick', onContext)
+    const onAux = (e) => { if (e.button === 2) onContext(e) } // secours si « contextmenu » n'est pas émis
+    window.addEventListener('auxclick', onAux)
     window.addEventListener('pointerdown', onDown)
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('contextmenu', onContext)
+      window.removeEventListener('dblclick', onContext)
+      window.removeEventListener('auxclick', onAux)
       window.removeEventListener('pointerdown', onDown)
       window.removeEventListener('keydown', onKey)
     }
   })
+
+  // dessin à la souris : un zigzag devient un ressort ; sur une extrémité, le bouton gauche la saisit et la tire
+  useEffect(() => {
+    if (phase !== 'main') return
+    const cv = sketchRef.current
+    const ctx = cv.getContext('2d')
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const resize = () => { cv.width = window.innerWidth * dpr; cv.height = window.innerHeight * dpr }
+    resize()
+    window.addEventListener('resize', resize)
+    const st = { mode: null, pts: [], fade: 0, raf: 0 }
+    const draw = (alpha) => {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      ctx.clearRect(0, 0, window.innerWidth, window.innerHeight)
+      if (st.pts.length < 2) return
+      ctx.globalAlpha = alpha
+      ctx.strokeStyle = '#3a3a42'; ctx.lineWidth = 2.6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'
+      ctx.beginPath()
+      st.pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)))
+      ctx.stroke()
+      ctx.globalAlpha = 1
+    }
+    const fadeOut = () => {
+      st.fade -= 0.06
+      draw(Math.max(0, st.fade))
+      if (st.fade > 0) st.raf = requestAnimationFrame(fadeOut)
+      else { st.pts = []; ctx.clearRect(0, 0, window.innerWidth, window.innerHeight) }
+    }
+    const onDown = (e) => {
+      if (e.button !== 0 || e.ctrlKey || (e.target.closest && e.target.closest('.wl-menu, .wl-fab'))) return // Ctrl+clic = clic droit sur Mac
+      const b = bridgeRef.current
+      if (!b) return
+      cancelAnimationFrame(st.raf)
+      if (b.mouseGrab(e.clientX, e.clientY)) { st.mode = 'drag'; document.body.style.cursor = 'grabbing'; return }
+      st.mode = 'draw'
+      st.pts = [{ x: e.clientX, y: e.clientY }]
+    }
+    const onMove = (e) => {
+      const b = bridgeRef.current
+      if (!b) return
+      if (st.mode === 'drag') { b.mouseMove(e.clientX, e.clientY); return }
+      if (st.mode === 'draw') {
+        const l = st.pts[st.pts.length - 1]
+        if (Math.hypot(e.clientX - l.x, e.clientY - l.y) >= 2) { st.pts.push({ x: e.clientX, y: e.clientY }); draw(1) }
+        return
+      }
+      document.body.style.cursor = b.mouseHover(e.clientX, e.clientY) ? 'grab' : ''
+    }
+    const onUp = () => {
+      const b = bridgeRef.current
+      if (st.mode === 'drag') { b && b.mouseRelease(); document.body.style.cursor = '' }
+      else if (st.mode === 'draw' && b) {
+        if (st.pts.length > 12 && b.addSpringFromStroke(st.pts)) { st.pts = []; draw(1); setHint(false) } // ressort reconnu
+        else { st.fade = 1; fadeOut() } // pas un ressort : le trait s'efface
+      }
+      st.mode = null
+    }
+    window.addEventListener('pointerdown', onDown)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    return () => {
+      cancelAnimationFrame(st.raf)
+      window.removeEventListener('resize', resize)
+      window.removeEventListener('pointerdown', onDown)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+    }
+  }, [phase])
+  useEffect(() => { if (phase === 'main') { const t = setTimeout(() => setHint(false), 9000); return () => clearTimeout(t) } }, [phase])
 
   const applyColor = (hex) => {
     if (!menu) return
@@ -1575,14 +1922,46 @@ export default function App() {
     bridgeRef.current && bridgeRef.current.setShape(menu.id, type)
     setMenu((m) => (m ? { ...m, type } : m))
   }
+  const toggleGravity = () => {
+    const on = !gravity
+    setGravity(on)
+    FOAM_X.gravity = on ? 9.81 : 0
+    closeMenu()
+  }
+  const addSpring = () => {
+    if (menu) bridgeRef.current && bridgeRef.current.addSpring(menu.sx ?? menu.x, menu.sy ?? menu.y)
+    closeMenu()
+  }
+  const setSpring = (patch) => {
+    if (!menu) return
+    bridgeRef.current && bridgeRef.current.setSpring(menu.id, patch)
+    setMenu((m) => (m ? { ...m, ...patch } : m))
+  }
+  const deleteSpring = () => {
+    if (menu) bridgeRef.current && bridgeRef.current.removeSpring(menu.id)
+    closeMenu()
+  }
   const doDelete = () => {
     if (menu) bridgeRef.current && bridgeRef.current.remove(menu.id)
     closeMenu()
   }
 
   return (
-    <div style={{ position: 'fixed', inset: 0, background: '#ffffff' }}>
+    <div style={{ position: 'fixed', inset: 0, background: BG_COLOR }}>
       <style>{MENU_CSS}</style>
+
+      {/* Sol noir : visible uniquement quand la gravité est active (même hauteur que le sol physique) */}
+      <div
+        style={{
+          position: 'absolute', left: 0, right: 0,
+          height: 3, // simple ligne ; son bord supérieur est à la hauteur du sol physique
+          bottom: `calc(${(FOAM_X.floorMargin / 9.326) * 100}% - 3px)`, // 9.326 = hauteur visible de la scène (fov 50, z = 10)
+          background: '#0b0b0d', pointerEvents: 'none',
+          transform: gravity ? 'translateY(0)' : 'translateY(12px)',
+          opacity: gravity ? 1 : 0,
+          transition: 'transform 0.4s ease, opacity 0.4s ease',
+        }}
+      />
 
       {/* Interface principale */}
       <Canvas
@@ -1598,6 +1977,9 @@ export default function App() {
         <Scene latestRef={latestRef} overlayRef={overlayRef} bridgeRef={bridgeRef} />
       </Canvas>
 
+      {/* Dessin à main levée (ressorts) */}
+      <canvas ref={sketchRef} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }} />
+
       {/* Retour visuel : squelette des mains (miroir) */}
       <canvas
         ref={overlayRef}
@@ -1612,7 +1994,31 @@ export default function App() {
         style={{ position: 'fixed', left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: 'none' }}
       />
 
-      {menu && <ContextMenu key={menu.key} menu={menu} closing={closing} onColor={applyColor} onDelete={doDelete} onShape={applyShape} />}
+      {phase === 'main' && hint && (
+        <div style={{ position: 'absolute', left: 0, right: 0, bottom: 26, textAlign: 'center', font: '13px -apple-system, system-ui, sans-serif', color: '#6d7a52', pointerEvents: 'none' }}>
+          Dessine un ressort à la souris (zigzag ou spires) · clique-glisse une extrémité pour le tirer
+        </div>
+      )}
+
+      {phase === 'main' && (
+        <button style={{ backgroundColor: '#18cccf' }}
+          className="wl-fab"
+          aria-label="Ouvrir le menu" title="Menu"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect()
+            clearTimeout(closeTimer.current)
+            setClosing(false)
+            // le menu s'ouvre au-dessus du bouton ; le ressort apparaît dans la scène, pas sous le menu
+            setMenu((m) => (m && m.bg ? null : { x: r.right - 220, y: r.top - 132, sx: window.innerWidth * 0.35, sy: window.innerHeight * 0.3, bg: true, key: performance.now() }))
+          }}
+        >
+        </button>
+      )}
+
+      {menu && menu.bg && <BackgroundMenu key={menu.key} menu={menu} closing={closing} gravity={gravity} onToggle={toggleGravity} onAddSpring={addSpring} />}
+      {menu && menu.spring && <SpringMenu key={menu.key} menu={menu} closing={closing} onSet={setSpring} onDelete={deleteSpring} />}
+      {menu && !menu.bg && !menu.spring && <ContextMenu key={menu.key} menu={menu} closing={closing} onColor={applyColor} onDelete={doDelete} onShape={applyShape} />}
 
       {error && phase === 'main' && (
         <div style={{
@@ -1620,6 +2026,15 @@ export default function App() {
           font: '13px system-ui, sans-serif', color: '#888',
         }}>
           {error}
+          <button
+            onClick={() => setCamAttempt((n) => n + 1)}
+            style={{
+              marginLeft: 10, font: 'inherit', color: '#555', background: 'none',
+              border: '1px solid #ccc', borderRadius: 6, padding: '2px 10px', cursor: 'pointer',
+            }}
+          >
+            Réessayer
+          </button>
         </div>
       )}
 
